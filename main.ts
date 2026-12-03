@@ -1,4 +1,11 @@
-// Original nonogram solver (written from scratch for this entry).
+// Original nonogram solver v2 (written from scratch for this entry).
+// v2 changes vs v1: LNS with incremental distance maintenance and seeded
+// continuation restarts; an exact bounded flip search (flipSearch2) over the
+// best complete candidate (branch on the broken line with the fewest
+// placements within dist+slack flips, total-cost excursion bound, flip
+// budget, transposition table); probing skipped when the free region is
+// large (measured useless there in v1); larger per-puzzle work budgets for
+// the big tier, all charged to one global account.
 // Method: exact line solving by automaton DP (forward/backward reachability
 // over block placements), queue-driven row/column propagation to a fixpoint,
 // root probing (failed-literal checks), then depth-first search that branches
@@ -403,7 +410,7 @@ function bestPlacement(line, costF, costE) {
 
 // Descent by optimal single-line re-placement, with seeded perturbations.
 // Deterministic: budgets count line moves and perturbations, never time.
-function lnsImprove(puz, start, moveBudget, rng) {
+function lnsImprove(puz, start, moveBudget, rng, attemptBudget) {
   const { W, H } = puz;
   const grid = Int8Array.from(start);
   const rowCost = new Float64Array(H), colCost = new Float64Array(W);
@@ -412,13 +419,21 @@ function lnsImprove(puz, start, moveBudget, rng) {
   for (let x = 0; x < W; x++) { colCost[x] = lineDist(puz.colLines[x], grid); total += colCost[x]; }
   let best = Int8Array.from(grid), bestTotal = total;
   const costF = new Float64Array(Math.max(W, H)), costE = new Float64Array(Math.max(W, H));
-  let moves = 0, sideways = 0, perturbs = 0;
+  let moves = 0, sideways = 0, perturbs = 0, attempts = 0;
+  // Incremental refresh: recompute distances only for the lines through the
+  // given changed cells (exact: other lines' distances cannot change).
+  const refreshCells = (cells) => {
+    const rowsSeen = new Set(), colsSeen = new Set();
+    for (const gi of cells) { rowsSeen.add((gi / W) | 0); colsSeen.add(gi % W); }
+    for (const y of rowsSeen) { const nd = lineDist(puz.rowLines[y], grid); total += nd - rowCost[y]; rowCost[y] = nd; }
+    for (const x of colsSeen) { const nd = lineDist(puz.colLines[x], grid); total += nd - colCost[x]; colCost[x] = nd; }
+  };
   const refresh = () => {
     total = 0;
     for (let y = 0; y < H; y++) { rowCost[y] = lineDist(puz.rowLines[y], grid); total += rowCost[y]; }
     for (let x = 0; x < W; x++) { colCost[x] = lineDist(puz.colLines[x], grid); total += colCost[x]; }
   };
-  while (total > 0 && moves < moveBudget) {
+  while (total > 0 && moves < moveBudget && (attemptBudget === undefined || attempts <= attemptBudget)) {
     let improved = false;
     const order = [];
     for (let y = 0; y < H; y++) if (rowCost[y] > 0) order.push([true, y]);
@@ -426,6 +441,8 @@ function lnsImprove(puz, start, moveBudget, rng) {
     for (let i = order.length - 1; i > 0; i--) { const j = (rng() * (i + 1)) | 0; const t = order[i]; order[i] = order[j]; order[j] = t; }
     for (const [isRow, li] of order) {
       if (total === 0 || moves >= moveBudget) break;
+      if (attemptBudget !== undefined && ++attempts > attemptBudget) break;
+      puz.lnsAttempts = (puz.lnsAttempts || 0) + 1;
       const line = isRow ? puz.rowLines[li] : puz.colLines[li];
       const n = line.n, off = line.offset, stp = line.step;
       const perpCosts = isRow ? colCost : rowCost;
@@ -448,18 +465,20 @@ function lnsImprove(puz, start, moveBudget, rng) {
       const lineCostNow = isRow ? rowCost[li] : colCost[li];
       const delta = newPerp - perpSum - lineCostNow;
       if (delta < 0 || (delta === 0 && sideways < 40)) {
-        let differs = false;
-        for (let i = 0; i < n; i++) { const gi = off + i * stp; if (grid[gi] !== pat[i]) { grid[gi] = pat[i]; differs = true; } }
-        if (!differs) continue;
+        const changedCells = [];
+        for (let i = 0; i < n; i++) { const gi = off + i * stp; if (grid[gi] !== pat[i]) { grid[gi] = pat[i]; changedCells.push(gi); } }
+        if (!changedCells.length) continue;
         moves++;
         if (delta === 0) sideways++; else sideways = 0;
-        refresh();
+        if (isRow) { total -= rowCost[li]; rowCost[li] = 0; } else { total -= colCost[li]; colCost[li] = 0; }
+        refreshCells(changedCells);
         improved = true;
         if (total < bestTotal) { bestTotal = total; best = Int8Array.from(grid); }
       }
     }
     if (!improved && total > 0) {
-      if (++perturbs > 10) break;
+      if (++perturbs > 24) break;
+      if (attemptBudget !== undefined && attempts > attemptBudget) break;
       grid.set(best);
       refresh();
       const badCells = [];
@@ -467,16 +486,179 @@ function lnsImprove(puz, start, moveBudget, rng) {
       for (let x = 0; x < W; x++) if (colCost[x] > 0) for (let y = 0; y < H; y++) badCells.push(y * W + x);
       if (!badCells.length) break;
       const flips = 3 + ((rng() * 5) | 0);
+      const flipped = [];
       for (let f = 0; f < flips; f++) {
         const gi = badCells[(rng() * badCells.length) | 0];
         grid[gi] = grid[gi] === FILLED ? EMPTY : FILLED;
+        flipped.push(gi);
       }
-      refresh();
+      refreshCells(flipped);
       sideways = 0;
     }
   }
   puz.lnsMoves = (puz.lnsMoves || 0) + moves + perturbs;
   return { grid: best, cost: bestTotal };
+}
+
+
+// ---- exact bounded-flip search over a complete candidate grid ----
+// placements of `line` within Hamming distance dmax of cur[] (FILLED/EMPTY)
+function placementsWithin(line, cur, dmax, cap) {
+  const { clues, n } = line;
+  const out = [];
+  const pat = new Int8Array(n).fill(EMPTY);
+  const k = clues.length;
+  const suf = new Int32Array(k + 1);
+  for (let b = k - 1; b >= 0; b--) suf[b] = suf[b + 1] + clues[b] + (b + 1 < k ? 1 : 0);
+  const filledSuffix = new Int32Array(n + 1);
+  for (let i = n - 1; i >= 0; i--) filledSuffix[i] = filledSuffix[i + 1] + (cur[i] === FILLED ? 1 : 0);
+  const filledPrefix = new Int32Array(n + 1);
+  for (let i = 0; i < n; i++) filledPrefix[i + 1] = filledPrefix[i] + (cur[i] === FILLED ? 1 : 0);
+  function rec(b, start, flips) {
+    if (out.length >= cap) return;
+    if (b === k) {
+      const f = flips + (start <= n ? filledSuffix[start] : 0);
+      if (f <= dmax) out.push({ pat: Int8Array.from(pat), cost: f });
+      return;
+    }
+    if (flips > dmax) return;
+    const len = clues[b], maxStart = n - suf[b];
+    for (let s = start; s <= maxStart; s++) {
+      const gapFlips = filledPrefix[s] - filledPrefix[start];
+      let blockFlips = 0;
+      for (let i = s; i < s + len; i++) if (cur[i] !== FILLED) blockFlips++;
+      const sep = (s + len < n && cur[s + len] === FILLED) ? 1 : 0;
+      const nf = flips + gapFlips + blockFlips + sep;
+      if (nf <= dmax) {
+        for (let i = s; i < s + len; i++) pat[i] = FILLED;
+        rec(b + 1, s + len + 1, nf);
+        for (let i = s; i < s + len; i++) pat[i] = EMPTY;
+      }
+      if (out.length >= cap) return;
+    }
+  }
+  rec(0, 0, 0);
+  return out;
+}
+
+// ---- flip search v2: exact bounded search over complete grids ----
+// State: complete grid, rowDist/colDist maintained incrementally.
+// Branch: broken line with the fewest placements within (dist+slack)
+// (enumeration capped). Prune: total lineDist above an excursion bound B,
+// total flips above T, and a transposition table keyed by the set of cells
+// differing from the start grid (revisited with >= flips is pruned).
+function flipSearch2(puz, cand, pref, nodeBudget, slack, flipBudget, boundExtra, capEnum) {
+  const { W, H } = puz;
+  const grid = Int8Array.from(cand);
+  const start = Int8Array.from(cand);
+  const rowDist = new Int32Array(H), colDist = new Int32Array(W);
+  let total = 0;
+  for (let y = 0; y < H; y++) { rowDist[y] = lineDist(puz.rowLines[y], grid); total += rowDist[y]; }
+  for (let x = 0; x < W; x++) { colDist[x] = lineDist(puz.colLines[x], grid); total += colDist[x]; }
+  const B = total + boundExtra;
+  let nodes = 0, hit = false;
+  const tt = new Map();
+  const diffList = []; // cells currently differing from start
+  const inDiff = new Uint8Array(W * H);
+  const cur = new Int8Array(Math.max(W, H));
+  function keyOf() {
+    // sorted diff indices joined; diffList maintained unsorted, sort a copy
+    if (diffList.length > 60) return null; // too big to key cheaply; skip TT
+    const a = diffList.slice().sort((x, y) => x - y);
+    return a.join(',');
+  }
+  function dfs(flipsUsed) {
+    if (total === 0) return true;
+    if (hit) return false;
+    if (++nodes > nodeBudget || puz.work > (puz.workCap || puz.workLimit)) { hit = true; return false; }
+    if (total > B || flipsUsed > flipBudget) return false;
+    const key = keyOf();
+    if (key !== null) {
+      const seen = tt.get(key);
+      if (seen !== undefined && seen <= flipsUsed) return false;
+      tt.set(key, flipsUsed);
+    }
+    // choose broken line: enumerate each broken line's placements with a
+    // small cap; pick the line with the fewest (forced if 1)
+    let chosen = null;
+    for (let pass = 0; pass < 2 && !chosen; pass++) {
+      for (let y = 0; y < H; y++) {
+        if (rowDist[y] === 0) continue;
+        const line = puz.rowLines[y];
+        for (let i = 0; i < line.n; i++) cur[i] = grid[line.offset + i * line.step];
+        const pls = placementsWithin(line, cur.subarray(0, line.n), Math.min(rowDist[y] + slack, flipBudget - flipsUsed), capEnum);
+        if (pls.length === 0) return false; // this line cannot be fixed within bounds -> dead
+        if (!chosen || pls.length < chosen.pls.length) chosen = { isRow: true, li: y, line, pls, dist: rowDist[y] };
+        if (pls.length === 1) break;
+      }
+      if (chosen && chosen.pls.length === 1) break;
+      for (let x = 0; x < W; x++) {
+        if (colDist[x] === 0) continue;
+        const line = puz.colLines[x];
+        for (let i = 0; i < line.n; i++) cur[i] = grid[line.offset + i * line.step];
+        const pls = placementsWithin(line, cur.subarray(0, line.n), Math.min(colDist[x] + slack, flipBudget - flipsUsed), capEnum);
+        if (pls.length === 0) return false;
+        if (!chosen || pls.length < chosen.pls.length) chosen = { isRow: false, li: x, line, pls, dist: colDist[x] };
+        if (pls.length === 1) break;
+      }
+    }
+    if (!chosen) return total === 0;
+    const { isRow, li, line, pls, dist } = chosen;
+    const n = line.n, off = line.offset, stp = line.step;
+    const scored = pls.map((p) => {
+      let agree = 0;
+      for (let i = 0; i < n; i++) { const gi = off + i * stp; if (p.pat[i] === pref[gi]) agree++; }
+      return [p.cost, -agree, p.pat];
+    });
+    scored.sort((a, b) => (a[0] - b[0]) || (a[1] - b[1]));
+    for (const [pcost, , pat] of scored) {
+      if (flipsUsed + pcost > flipBudget) continue;
+      const changed = [];
+      for (let i = 0; i < n; i++) {
+        const gi = off + i * stp;
+        if (grid[gi] !== pat[i]) { changed.push(gi); grid[gi] = pat[i]; }
+      }
+      for (const gi of changed) {
+        if (inDiff[gi]) { inDiff[gi] = 0; diffList.splice(diffList.indexOf(gi), 1); }
+        else { inDiff[gi] = 1; diffList.push(gi); }
+      }
+      const savedTotal = total;
+      if (isRow) { total -= rowDist[li]; rowDist[li] = 0; } else { total -= colDist[li]; colDist[li] = 0; }
+      const touched = [], savedDist = [];
+      for (const gi of changed) {
+        const pi = isRow ? gi % W : (gi / W) | 0;
+        if (!touched.includes(pi)) touched.push(pi);
+      }
+      for (const pi of touched) {
+        const pl = isRow ? puz.colLines[pi] : puz.rowLines[pi];
+        const old = isRow ? colDist[pi] : rowDist[pi];
+        savedDist.push(old);
+        const nd = lineDist(pl, grid);
+        if (isRow) colDist[pi] = nd; else rowDist[pi] = nd;
+        total += nd - old;
+      }
+      if (total <= B && dfs(flipsUsed + pcost)) return true;
+      for (let t = 0; t < touched.length; t++) {
+        const pi = touched[t];
+        if (isRow) colDist[pi] = savedDist[t]; else rowDist[pi] = savedDist[t];
+      }
+      if (isRow) rowDist[li] = dist; else colDist[li] = dist;
+      total = savedTotal;
+      for (const gi of changed) {
+        grid[gi] = grid[gi] === FILLED ? EMPTY : FILLED;
+        if (inDiff[gi]) { inDiff[gi] = 0; diffList.splice(diffList.indexOf(gi), 1); }
+        else { inDiff[gi] = 1; diffList.push(gi); }
+      }
+      if (hit) return false;
+    }
+    return false;
+  }
+  const ok = dfs(0);
+  puz.flipNodes = (puz.flipNodes || 0) + nodes;
+  flipSearch2.lastNodes = nodes;
+  flipSearch2.lastHit = hit;
+  flipSearch2.lastTT = tt.size;
+  return ok ? grid : null;
 }
 
 // ---------- solver ----------
@@ -819,44 +1001,100 @@ function solvePuzzle(puz, opts) {
   {
     let bestGrid = rounded, bestCost = 0;
     for (const l of puz.lines) bestCost += lineDist(l, rounded);
-    const lns = lnsImprove(puz, rounded, area > 2000 ? 80 : 55, makeRng(987654321));
+    const bigTier = area > 2000;
+    // First LNS run uses v1's exact parameters, so candA below is exactly
+    // the candidate v1's repair pipeline saw.
+    const lns = lnsImprove(puz, rounded, bigTier ? 80 : 55, makeRng(987654321));
     puz.lnsCost = lns.cost;
     if (lns.cost === 0 && verify(puz, lns.grid)) return lns.grid;
     if (lns.cost > 0 && lns.cost < bestCost) { bestGrid = lns.grid; bestCost = lns.cost; }
-    const prefL = Int8Array.from(prefB);
-    for (let i = 0; i < area; i++) if (root[i] === UNKNOWN) prefL[i] = bestGrid[i];
-    const badRow = puz.rowLines.map((l) => lineBad(l, bestGrid));
-    const badCol = puz.colLines.map((l) => lineBad(l, bestGrid));
-    // cells in alternating 2x2 blocks of the candidate grid: a wrong cell
-    // whose row and column both look right must hide in such a switch
-    const switchCell = new Uint8Array(area);
-    for (let y = 0; y + 1 < H; y++) for (let x = 0; x + 1 < W; x++) {
-      const a = bestGrid[y * W + x], b = bestGrid[y * W + x + 1];
-      const c = bestGrid[(y + 1) * W + x], d = bestGrid[(y + 1) * W + x + 1];
-      if (a === d && b === c && a !== b) {
-        switchCell[y * W + x] = switchCell[y * W + x + 1] = 1;
-        switchCell[(y + 1) * W + x] = switchCell[(y + 1) * W + x + 1] = 1;
+    const candA = bestGrid;
+    const prefA = Int8Array.from(prefB);
+    for (let i = 0; i < area; i++) if (root[i] === UNKNOWN) prefA[i] = candA[i];
+    // Continuation restarts from the best grid with fresh seeds: a better
+    // (lower line-distance) candidate for the flip finisher and for a
+    // second repair attempt.
+    if (bigTier && bestCost > 0) {
+      for (let s = 0; s < 2; s++) {
+        const l2 = lnsImprove(puz, bestGrid, 220, makeRng(7654321 + s * 999983), 500);
+        if (l2.cost === 0 && verify(puz, l2.grid)) return l2.grid;
+        if (l2.cost > 0 && l2.cost < bestCost) { bestGrid = l2.grid; bestCost = l2.cost; puz.lnsCost = l2.cost; }
+        if (bestCost <= 2) break;
       }
     }
-    for (const widenConf of [0.97, 0.995, 1.01]) {
-      if (puz.work >= puz.workLimit) break;
-      const g = Int8Array.from(bestGrid);
+    const prefL = Int8Array.from(prefB);
+    for (let i = 0; i < area; i++) if (root[i] === UNKNOWN) prefL[i] = bestGrid[i];
+
+    const evidence = (cand) => {
+      const badRow = puz.rowLines.map((l) => lineBad(l, cand));
+      const badCol = puz.colLines.map((l) => lineBad(l, cand));
+      const sw = new Uint8Array(area);
+      for (let y = 0; y + 1 < H; y++) for (let x = 0; x + 1 < W; x++) {
+        const a = cand[y * W + x], b = cand[y * W + x + 1];
+        const c = cand[(y + 1) * W + x], d = cand[(y + 1) * W + x + 1];
+        if (a === d && b === c && a !== b) {
+          sw[y * W + x] = sw[y * W + x + 1] = 1;
+          sw[(y + 1) * W + x] = sw[(y + 1) * W + x + 1] = 1;
+        }
+      }
+      return { badRow, badCol, sw };
+    };
+    // One repair attempt over a candidate: v1's widen loop (freeze the
+    // candidate outside its broken lines + low-confidence + switching
+    // cells [+ an optional extra free mask], probe, exact core search,
+    // widening the free set if the freeze proves wrong).
+    function attemptRepair(cand, pref, extraFree) {
+      const { badRow, badCol, sw } = evidence(cand);
+      for (const widenConf of [0.97, 0.995, 1.01]) {
+        if (puz.work >= puz.workLimit) break;
+        const g = Int8Array.from(cand);
+        for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+          const i = y * W + x;
+          if (root[i] !== UNKNOWN) { g[i] = root[i]; continue; }
+          if (badRow[y] || badCol[x] || conf[i] < widenConf || sw[i] || (extraFree && extraFree[i])) g[i] = UNKNOWN;
+        }
+        puz.workCap = Math.min(puz.workLimit, puz.work + Math.floor((puz.workLimit - puz.work) * 0.3) + 10000);
+        const pg = coreProbe(g, 2);
+        if (pg === null) { puz.workCap = puz.workLimit; continue; }
+        if (puz.unknownCount(pg) === 0 && verify(puz, pg)) { puz.workCap = puz.workLimit; return pg; }
+        puz.workCap = puz.workLimit;
+        const rc = coreDfs(pg, pref, conf, 80000);
+        if (rc.sol) return rc.sol;
+        if (rc.hit) break;
+        const rd = dynamicDfs(pg, pref, conf, 20000);
+        if (rd.sol) return rd.sol;
+        if (rd.hit) break;
+      }
+      return null;
+    }
+    // Attempt 1: v1's exact repair configuration.
+    {
+      const sol = attemptRepair(candA, prefA, null);
+      if (sol) return sol;
+    }
+    // Flip finisher over the best (restarted) candidate: exhaustive at
+    // slack <= 1, one wider attempt when the candidate is very close.
+    // Bounded by node caps, not by puz.work, so it cannot starve phase C.
+    if (bestCost > 0 && puz.work < puz.workLimit) {
+      const attempts = [[0, 16, 2, 20000], [1, 24, 6, 20000]];
+      if (bestCost <= 3) attempts.push([2, 36, 12, 12000]);
+      for (const [sl, T, be, nb] of attempts) {
+        const fs = flipSearch2(puz, bestGrid, prefL, nb, sl, T, be, 48);
+        if (fs && verify(puz, fs)) return fs;
+      }
+    }
+    // Attempt 2: repair from the restarted candidate, with the free set
+    // unioned with attempt 1's evidence (broken lines of candA and every
+    // cell the two candidates disagree on stay free).
+    if (bestGrid !== candA && puz.work < puz.workLimit * 0.55) {
+      const evA = evidence(candA);
+      const extraFree = new Uint8Array(area);
       for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
         const i = y * W + x;
-        if (root[i] !== UNKNOWN) { g[i] = root[i]; continue; }
-        if (badRow[y] || badCol[x] || conf[i] < widenConf || switchCell[i]) g[i] = UNKNOWN;
+        if (evA.badRow[y] || evA.badCol[x] || evA.sw[i] || candA[i] !== bestGrid[i]) extraFree[i] = 1;
       }
-      puz.workCap = Math.min(puz.workLimit, puz.work + Math.floor((puz.workLimit - puz.work) * 0.3) + 10000);
-      const pg = coreProbe(g, 2);
-      if (pg === null) { puz.workCap = puz.workLimit; continue; }
-      if (puz.unknownCount(pg) === 0 && verify(puz, pg)) { puz.workCap = puz.workLimit; return pg; }
-      puz.workCap = puz.workLimit;
-      const rc = coreDfs(pg, prefL, conf, 80000);
-      if (rc.sol) return rc.sol;
-      if (rc.hit) break;
-      const rd = dynamicDfs(pg, prefL, conf, 20000);
-      if (rd.sol) return rd.sol;
-      if (rd.hit) break;
+      const sol = attemptRepair(bestGrid, prefL, extraFree);
+      if (sol) return sol;
     }
   }
 
@@ -864,7 +1102,7 @@ function solvePuzzle(puz, opts) {
   let budget = 1500;
   let restart = 0;
   const phaseCStart = puz.nodes;
-  while (puz.nodes < opts.nodeLimit && puz.nodes - phaseCStart < 2500 && restart <= 24) {
+  while (puz.nodes < opts.nodeLimit && puz.nodes - phaseCStart < 1400 && restart <= 24) {
     const rng = makeRng(0x9e3779b9 + restart * 7919);
     const jitter = restart === 0 ? 0 : 0.35 + 0.15 * (restart % 4);
     const score = new Float64Array(area);
@@ -938,7 +1176,7 @@ for (const id of ids) {
 // cheap puzzles first; deterministic order (area, then id)
 jobs.sort((a, b) => (a.W * a.H - b.W * b.H) || (a.id < b.id ? -1 : 1));
 
-const GLOBAL_UNITS = 1700000;
+const GLOBAL_UNITS = 2300000;
 let spentUnits = 0;
 for (const job of jobs) {
   const puz = new Puzzle(job.W, job.H, job.rows, job.cols);
@@ -949,8 +1187,8 @@ for (const job of jobs) {
   // puzzles early in the order cannot starve or overrun the set's wall
   const remaining = GLOBAL_UNITS - spentUnits;
   const opts = {
-    workLimit: Math.max(55000, Math.min(50000 + area * 13, remaining)),
-    nodeLimit: 4000 + area * 12,
+    workLimit: Math.max(55000, Math.min(50000 + area * 17, remaining)),
+    nodeLimit: 4000 + area * 14,
   };
 
   let grid;
@@ -969,6 +1207,6 @@ for (const job of jobs) {
   }
   mkdirSync(join(O, job.id), { recursive: true });
   writeFileSync(join(O, job.id, 'solution.txt'), rowsOut.join('\n') + '\n');
-  spentUnits += puz.work + (puz.bpSweeps || 0) * 500 + (puz.lnsMoves || 0) * 1200;
+  spentUnits += puz.work + (puz.bpSweeps || 0) * 500 + (puz.lnsAttempts || 0) * 200 + (puz.flipNodes || 0) * 6;
   console.error(`${job.id} ${job.W}x${job.H} work=${puz.work} nodes=${puz.nodes} bp=${puz.bpIters || 0} lns=${puz.lnsCost === undefined ? '-' : puz.lnsCost} solved=${verify(puz, grid)} spent=${spentUnits}`);
 }
